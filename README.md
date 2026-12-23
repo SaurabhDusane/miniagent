@@ -1,6 +1,13 @@
 # miniagent
 
-A minimal tool-calling ReAct agent built from scratch on the raw Anthropic SDK — no LangChain, no LangGraph, no agent framework.
+A tool-calling ReAct agent built from scratch on the raw Anthropic SDK, with no LangChain, LangGraph or other agent framework.
+
+- **One readable loop.** The whole agent is a single class in [`miniagent/agent.py`](miniagent/agent.py), about 240 lines.
+- **Five built-in tools.** Calculator, read a file, write a file, run Python, and web search. Adding one takes a function and a docstring.
+- **Handles what goes wrong.** Tool errors go back to the model, repeated calls stop the run, and long conversations are trimmed to a token budget.
+- **Every step recorded.** Model responses, tool calls and the final answer are written to a JSONL trace.
+
+[Case study](https://portfolio-website-two-sigma-63.vercel.app/projects/miniagent) · [Setup](#setup) · [Design decisions](#design-decisions)
 
 ## Why build the loop by hand?
 
@@ -8,40 +15,13 @@ Most real-world agents sit on top of thick frameworks. That is fine until you ne
 
 ## ReAct loop
 
-```
-User
- │
- ▼
-┌─────────────────┐
-│ 1. Append user  │
-│    turn to      │
-│    memory       │
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐      tool_use
-│ 2. Call Claude  │────────────────┐
-│    with tools   │                │
-└────────┬────────┘                │
-         │ end_turn                 │
-         ▼                          ▼
-┌─────────────────┐      ┌─────────────────┐
-│ 3. Return final │      │ 3. Execute each │
-│    text answer  │      │    tool         │
-└─────────────────┘      └────────┬────────┘
-                                    │
-                                    ▼
-                           ┌─────────────────┐
-                           │ 4. Append tool  │
-                           │    results to   │
-                           │    memory       │
-                           └─────────────────┘
-                                    │
-                                    ▼
-                           ┌─────────────────┐
-                           │ 5. Go back to   │
-                           │    step 2       │
-                           └─────────────────┘
+```mermaid
+flowchart LR
+  U[User turn] --> M[(Memory)]
+  M --> C[Call Claude with tools]
+  C -->|end_turn| A[Final answer]
+  C -->|tool_use| T[Run each tool]
+  T --> M
 ```
 
 ## Setup
@@ -58,9 +38,9 @@ Copy the example environment file and add your Anthropic API key:
 
 ```bash
 cp .env.example .env
-# edit .env
-ANTHROPIC_API_KEY=sk-ant-...
 ```
+
+Then set `ANTHROPIC_API_KEY` in `.env`.
 
 `.env` is already in `.gitignore`, so your key will never be committed.
 
@@ -90,17 +70,18 @@ Goodbye.
 ## Run the tests
 
 ```bash
+pip install -e ".[dev]"
 python -m pytest tests/ -v
 ```
 
 ## Design decisions
 
-- **Raw Anthropic SDK.** No framework between the agent and the Messages API. The entire loop is ~200 lines of Python and easy to trace.
+- **Raw Anthropic SDK.** No framework between the agent and the Messages API. The entire loop is about 240 lines of Python and easy to trace.
 - **Automatic tool schemas.** The `@tool` decorator in `miniagent/tools/registry.py` builds Anthropic-compatible JSON schemas from function signatures and docstrings, so adding a new tool is one function and one docstring.
 - **Errors are signals.** Tool exceptions are caught and returned as `tool_result` error blocks. This lets the model recover instead of crashing the agent.
 - **Loop detection.** Repeated identical tool calls are detected by comparing the last two turns. If the same call is made twice in a row, the agent aborts with `stop_reason=loop_detected`.
 - **Memory trimming.** `ConversationMemory` trims the oldest assistant/tool-result pairs once the conversation exceeds the token budget, always keeping the system prompt and the latest user turn.
-- **Safe code execution.** `run_python` writes code to a temporary file and runs it in a separate `python` subprocess with a timeout. Code never executes in the agent process.
+- **Code runs in its own process.** `run_python` writes code to a temporary file and runs it in a separate `python` subprocess with a timeout, never in the agent process. It isn't a sandbox: the code has the same file and network access as you do.
 - **Structured tracing.** `Tracer` writes every model response, tool execution, and finish event to a JSONL file (`miniagent_trace.jsonl`) and pretty-prints the same events to stderr.
 
 ## Project structure
