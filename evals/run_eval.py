@@ -5,7 +5,8 @@
         --base-url http://localhost:11434 --repeats 3             # free, on your machine
 
 Add ``--no-thinking`` for a model that thinks before it answers, when the machine is too slow
-for that. It applies to the agent and to the model on its own.
+for that. It applies to the agent and to the model on its own. ``--resume`` goes on from the
+saved attempts after an interrupted run, or adds repeats to a finished one.
 
 Any server that speaks the Anthropic Messages API works. The agent isn't changed for the
 evaluation: same loop, same tools, same system prompt. For comparison, the model also gets
@@ -34,6 +35,10 @@ from evals.tasks import TASKS, Task
 
 RESULTS = Path(__file__).resolve().parent / "results"
 
+# Seconds to wait for one answer. The client's own limit is ten minutes, after which it asks
+# again: on a slow machine that cuts long answers off and gives them extra tries.
+ANSWER_TIMEOUT = 3600
+
 
 @contextlib.contextmanager
 def working_folder(task: Task):
@@ -51,9 +56,11 @@ def working_folder(task: Task):
             os.chdir(before)
 
 
-def without_thinking(client: Any) -> Any:
-    """The same client, asking the model to answer without a thinking phase."""
-    client.messages.create = functools.partial(client.messages.create, thinking={"type": "disabled"})
+def prepared(client: Any, thinking: bool) -> Any:
+    """The same client, waiting for slow answers and, if asked, without a thinking phase."""
+    client = client.with_options(timeout=ANSWER_TIMEOUT)
+    if not thinking:
+        client.messages.create = functools.partial(client.messages.create, thinking={"type": "disabled"})
     return client
 
 
@@ -67,8 +74,7 @@ def run_agent(task: Task, model: str, api_key: str, thinking: bool = True) -> Di
         try:
             with contextlib.redirect_stderr(io.StringIO()):
                 agent = Agent(api_key=api_key, model=model, log_path=str(trace))
-                if not thinking:
-                    without_thinking(agent.client)
+                agent.client = prepared(agent.client, thinking)
                 outcome = agent.run(task.prompt)
         except Exception as exc:  # noqa: BLE001 - a crash is a failed attempt, not a crashed run
             outcome = {"answer": "", "iterations": 0, "stop_reason": f"crash: {type(exc).__name__}"}
@@ -93,9 +99,7 @@ def run_model_alone(task: Task, model: str, api_key: str, thinking: bool = True)
 
     started = time.time()
     try:
-        client = Anthropic(api_key=api_key)
-        if not thinking:
-            without_thinking(client)
+        client = prepared(Anthropic(api_key=api_key), thinking)
         reply = client.messages.create(
             model=model, max_tokens=4096, messages=[{"role": "user", "content": task.prompt}]
         )
@@ -139,6 +143,7 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--only", nargs="+", help="task names")
     parser.add_argument("--no-thinking", action="store_true", help="answer without a thinking phase")
+    parser.add_argument("--resume", action="store_true", help="keep the saved attempts and add the rest")
     parser.add_argument("--note", default="", help="what it ran on, saved with the results")
     args = parser.parse_args()
 
@@ -163,6 +168,13 @@ def main() -> None:
     }
     path = RESULTS / (re.sub(r"[^A-Za-z0-9.-]+", "-", args.model) + ".json")
 
+    if args.resume and not args.only and path.exists():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved["run"]["thinking"] != thinking:
+            parser.error("the saved attempts used a different thinking setting")
+        agent, alone = saved["agent"], saved["model_alone"]
+        run["date"] = saved["run"]["date"]
+
     def save(complete: bool) -> Dict[str, Any]:
         summary = {"agent": summarise(agent)}
         if alone:
@@ -180,11 +192,13 @@ def main() -> None:
 
     for repeat in range(1, args.repeats + 1):
         for task in tasks:
-            attempt = {"repeat": repeat, **run_agent(task, args.model, api_key, thinking)}
-            agent.append(attempt)
-            line = f"{repeat} agent {task.name}: {'pass' if attempt['passed'] else 'FAIL'}"
-            print(f"{line} {attempt['stop_reason']} {attempt['seconds']}s {attempt['tools']}", flush=True)
-            if task.group == "calculate":
+            key = (repeat, task.name)
+            if key not in {(a["repeat"], a["task"]) for a in agent}:
+                attempt = {"repeat": repeat, **run_agent(task, args.model, api_key, thinking)}
+                agent.append(attempt)
+                line = f"{repeat} agent {task.name}: {'pass' if attempt['passed'] else 'FAIL'}"
+                print(f"{line} {attempt['stop_reason']} {attempt['seconds']}s {attempt['tools']}", flush=True)
+            if task.group == "calculate" and key not in {(a["repeat"], a["task"]) for a in alone}:
                 attempt = {"repeat": repeat, **run_model_alone(task, args.model, api_key, thinking)}
                 alone.append(attempt)
                 line = f"{repeat} alone {task.name}: {'pass' if attempt['passed'] else 'FAIL'}"

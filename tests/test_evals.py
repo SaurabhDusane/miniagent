@@ -1,8 +1,11 @@
 """Checks on the evaluation tasks themselves. No model is called."""
 
+import json
+
 import pytest
 
-from evals.run_eval import run_agent, run_model_alone, summarise, working_folder
+from evals import run_eval
+from evals.run_eval import ANSWER_TIMEOUT, run_agent, run_model_alone, summarise, working_folder
 from evals.tasks import TASKS, UNITS, collatz_steps, numbers
 
 BY_NAME = {task.name: task for task in TASKS}
@@ -56,3 +59,50 @@ def test_thinking_is_switched_off_only_when_asked(monkeypatch, attempt, thinking
     monkeypatch.setattr("anthropic.resources.messages.Messages.create", create)
     attempt(BY_NAME["product"], "any", "key", thinking=thinking)
     assert [call.get("thinking") for call in calls] == [None if thinking else {"type": "disabled"}]
+
+
+@pytest.mark.parametrize("attempt", [run_agent, run_model_alone])
+def test_a_slow_answer_is_waited_for(monkeypatch, attempt):
+    """The client's own limit is ten minutes, and it then asks again."""
+    waits = []
+
+    def create(self, **kwargs):
+        waits.append(self._client.timeout)
+        raise RuntimeError("no server")
+
+    monkeypatch.setattr("anthropic.resources.messages.Messages.create", create)
+    attempt(BY_NAME["product"], "any", "key")
+    assert waits == [ANSWER_TIMEOUT]
+
+
+def test_resume_keeps_saved_attempts_and_adds_the_rest(monkeypatch, tmp_path):
+    def attempt(task, *args):
+        asked.append(task.name)
+        result = {"task": task.name, "group": task.group, "passed": True, "stop_reason": "end_turn"}
+        return {**result, "seconds": 1.0, "tools": []}
+
+    def evaluate(*extra):
+        asked.clear()
+        monkeypatch.setattr("sys.argv", ["run_eval", "--model", "m", "--base-url", "http://x", *extra])
+        run_eval.main()
+        return json.loads((tmp_path / "m.json").read_text())
+
+    asked = []
+    monkeypatch.setattr(run_eval, "RESULTS", tmp_path)
+    monkeypatch.setattr(run_eval, "run_agent", attempt)
+    monkeypatch.setattr(run_eval, "run_model_alone", attempt)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "")
+    once = evaluate()
+    assert len(asked) == 24 + 8
+
+    del once["agent"][5:]
+    (tmp_path / "m.json").write_text(json.dumps(once))
+    assert evaluate("--resume")["summary"] == {
+        "agent": summarise([{**a, "repeat": 1} for a in once["agent"]] + [attempt(t) for t in TASKS[5:]]),
+        "model_alone_on_calculate": once["summary"]["model_alone_on_calculate"],
+    }
+
+    twice = evaluate("--resume", "--repeats", "2")
+    assert len(asked) == 24 + 8
+    assert twice["summary"]["agent"]["attempts"] == 48
+    assert twice["run"]["complete"]
