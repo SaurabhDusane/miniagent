@@ -4,16 +4,20 @@
     ollama pull qwen3.5:4b && python -m evals.run_eval --model qwen3.5:4b \
         --base-url http://localhost:11434 --repeats 3             # free, on your machine
 
+Add ``--no-thinking`` for a model that thinks before it answers, when the machine is too slow
+for that. It applies to the agent and to the model on its own.
+
 Any server that speaks the Anthropic Messages API works. The agent isn't changed for the
 evaluation: same loop, same tools, same system prompt. For comparison, the model also gets
 the ``calculate`` tasks on its own, in one call without tools.
 
-Writes ``evals/results/<model>.json``. The agent runs code the model writes, so use a
+Writes ``evals/results/<model>.json``, after every attempt. The agent runs code the model writes, so use a
 machine where that is acceptable.
 """
 
 import argparse
 import contextlib
+import functools
 import io
 import json
 import os
@@ -47,7 +51,13 @@ def working_folder(task: Task):
             os.chdir(before)
 
 
-def run_agent(task: Task, model: str, api_key: str) -> Dict[str, Any]:
+def without_thinking(client: Any) -> Any:
+    """The same client, asking the model to answer without a thinking phase."""
+    client.messages.create = functools.partial(client.messages.create, thinking={"type": "disabled"})
+    return client
+
+
+def run_agent(task: Task, model: str, api_key: str, thinking: bool = True) -> Dict[str, Any]:
     """One attempt with the full agent."""
     from miniagent.agent import Agent
 
@@ -56,7 +66,10 @@ def run_agent(task: Task, model: str, api_key: str) -> Dict[str, Any]:
         started = time.time()
         try:
             with contextlib.redirect_stderr(io.StringIO()):
-                outcome = Agent(api_key=api_key, model=model, log_path=str(trace)).run(task.prompt)
+                agent = Agent(api_key=api_key, model=model, log_path=str(trace))
+                if not thinking:
+                    without_thinking(agent.client)
+                outcome = agent.run(task.prompt)
         except Exception as exc:  # noqa: BLE001 - a crash is a failed attempt, not a crashed run
             outcome = {"answer": "", "iterations": 0, "stop_reason": f"crash: {type(exc).__name__}"}
         seconds = time.time() - started
@@ -74,13 +87,16 @@ def run_agent(task: Task, model: str, api_key: str) -> Dict[str, Any]:
         }
 
 
-def run_model_alone(task: Task, model: str, api_key: str) -> Dict[str, Any]:
+def run_model_alone(task: Task, model: str, api_key: str, thinking: bool = True) -> Dict[str, Any]:
     """One attempt in a single call, without tools."""
     from anthropic import Anthropic
 
     started = time.time()
     try:
-        reply = Anthropic(api_key=api_key).messages.create(
+        client = Anthropic(api_key=api_key)
+        if not thinking:
+            without_thinking(client)
+        reply = client.messages.create(
             model=model, max_tokens=4096, messages=[{"role": "user", "content": task.prompt}]
         )
         answer = "".join(b.text for b in reply.content if b.type == "text")
@@ -122,6 +138,7 @@ def main() -> None:
     parser.add_argument("--base-url", help="a server that speaks the Anthropic Messages API")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--only", nargs="+", help="task names")
+    parser.add_argument("--no-thinking", action="store_true", help="answer without a thinking phase")
     parser.add_argument("--note", default="", help="what it ran on, saved with the results")
     args = parser.parse_args()
 
@@ -136,33 +153,47 @@ def main() -> None:
     tasks = [t for t in TASKS if not args.only or t.name in args.only]
     agent: List[Dict[str, Any]] = []
     alone: List[Dict[str, Any]] = []
+    thinking = not args.no_thinking
+    run = {
+        "model": args.model,
+        "date": str(date.today()),
+        "repeats": args.repeats,
+        "thinking": thinking,
+        "note": args.note,
+    }
+    path = RESULTS / (re.sub(r"[^A-Za-z0-9.-]+", "-", args.model) + ".json")
+
+    def save(complete: bool) -> Dict[str, Any]:
+        summary = {"agent": summarise(agent)}
+        if alone:
+            summary["model_alone_on_calculate"] = summarise(alone)
+        if not args.only:
+            RESULTS.mkdir(parents=True, exist_ok=True)
+            result = {
+                "run": {**run, "complete": complete},
+                "summary": summary,
+                "agent": agent,
+                "model_alone": alone,
+            }
+            path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        return summary
+
     for repeat in range(1, args.repeats + 1):
         for task in tasks:
-            attempt = {"repeat": repeat, **run_agent(task, args.model, api_key)}
+            attempt = {"repeat": repeat, **run_agent(task, args.model, api_key, thinking)}
             agent.append(attempt)
             line = f"{repeat} agent {task.name}: {'pass' if attempt['passed'] else 'FAIL'}"
             print(f"{line} {attempt['stop_reason']} {attempt['seconds']}s {attempt['tools']}", flush=True)
             if task.group == "calculate":
-                attempt = {"repeat": repeat, **run_model_alone(task, args.model, api_key)}
+                attempt = {"repeat": repeat, **run_model_alone(task, args.model, api_key, thinking)}
                 alone.append(attempt)
                 line = f"{repeat} alone {task.name}: {'pass' if attempt['passed'] else 'FAIL'}"
                 print(f"{line} {attempt['stop_reason']} {attempt['seconds']}s", flush=True)
+            save(complete=False)
 
-    summary = {"agent": summarise(agent)}
-    if alone:
-        summary["model_alone_on_calculate"] = summarise(alone)
-    print(json.dumps(summary, indent=2))
-    if args.only:
-        return
-    RESULTS.mkdir(parents=True, exist_ok=True)
-    path = RESULTS / (re.sub(r"[^A-Za-z0-9.-]+", "-", args.model) + ".json")
-    run = {"model": args.model, "date": str(date.today()), "repeats": args.repeats, "note": args.note}
-    path.write_text(
-        json.dumps({"run": run, "summary": summary, "agent": agent, "model_alone": alone}, indent=2)
-        + "\n",
-        encoding="utf-8",
-    )
-    print(f"wrote {path}")
+    print(json.dumps(save(complete=True), indent=2))
+    if not args.only:
+        print(f"wrote {path}")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 import pytest
 
-from evals.run_eval import run_agent, summarise, working_folder
+from evals.run_eval import run_agent, run_model_alone, summarise, working_folder
 from evals.tasks import TASKS, UNITS, collatz_steps, numbers
 
 BY_NAME = {task.name: task for task in TASKS}
@@ -42,3 +42,17 @@ def test_a_crash_counts_as_a_failed_attempt(monkeypatch):
     assert not attempt["passed"]
     assert attempt["stop_reason"] == "crash: RuntimeError"
     assert summarise([attempt])["passed"] == 0
+
+
+@pytest.mark.parametrize("attempt", [run_agent, run_model_alone])
+@pytest.mark.parametrize("thinking", [True, False])
+def test_thinking_is_switched_off_only_when_asked(monkeypatch, attempt, thinking):
+    calls = []
+
+    def create(self, **kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("no server")
+
+    monkeypatch.setattr("anthropic.resources.messages.Messages.create", create)
+    attempt(BY_NAME["product"], "any", "key", thinking=thinking)
+    assert [call.get("thinking") for call in calls] == [None if thinking else {"type": "disabled"}]
